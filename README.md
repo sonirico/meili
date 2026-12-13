@@ -44,7 +44,7 @@ cargo install --path .
 ```
 
 The binary is `meili`. It keeps its config in `~/.config/meili/` and a
-metadata cache in `~/.cache/meili/gmail.sqlite`.
+metadata cache in `~/.cache/meili/`, one directory per profile in each.
 
 ## Login
 
@@ -56,7 +56,8 @@ bring your own. It takes five minutes and you do it once.
    Then either publish it ("In production") or add your own address as a
    test user. Unpublished apps get refresh tokens that expire after 7 days.
 3. Create an OAuth client of type "Desktop app": https://console.cloud.google.com/auth/clients
-4. Download its JSON and save it as `~/.config/meili/client_secret.json`.
+4. Download its JSON and save it as
+   `~/.config/meili/profiles/default/client_secret.json`.
 5. Run `meili login`. The browser opens, you consent, and the terminal
    prints the account it logged in as.
 
@@ -70,6 +71,24 @@ script never hangs waiting for a redirect.
 
 The token asks for the full Gmail scope (`https://mail.google.com/`).
 Permanent delete and send need it, and asking once beats asking twice.
+
+## Profiles
+
+A profile is one account: its own OAuth client, token and cache. Without
+any setup you are on the profile `default`.
+
+```
+meili profile use work     # switch; every later command uses work
+meili profile ls           # list them, the active one marked with *
+meili --profile default mail list   # another profile for one run
+```
+
+`profile use` takes any name of letters, digits, `-` and `_`. A new
+profile starts empty: save a `client_secret.json` in
+`~/.config/meili/profiles/<name>/`, the same file as another profile's or
+one from another OAuth client, and run `meili login`.
+
+The active profile is the name in `~/.config/meili/profile`.
 
 ## The TUI
 
@@ -213,6 +232,7 @@ src/gmail.rs     the Gmail provider, the only file that knows Gmail types
 src/demo.rs      the in-memory provider behind --demo
 src/auth.rs      OAuth delegates: open the browser, or refuse to
 src/cache.rs     SQLite metadata cache
+src/profile.rs   the active profile and the profile commands
 src/mail.rs      domain types shared by both front ends
 ```
 
@@ -236,7 +256,7 @@ vhs demo/cli.tape
 
 ## Not here
 
-Multiple accounts, HTML rendering, CC/BCC, a local search index,
+HTML rendering, CC/BCC, a local search index,
 offline mode. Open an issue if one of them is blocking you.
 
 ## License

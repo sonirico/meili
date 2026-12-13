@@ -4,6 +4,7 @@ mod cli;
 mod demo;
 mod gmail;
 mod mail;
+mod profile;
 mod provider;
 mod tui;
 
@@ -16,6 +17,7 @@ use crate::cache::Cache;
 use crate::cli::MailCmd;
 use crate::demo::Demo;
 use crate::gmail::{AuthMode, Client};
+use crate::profile::ProfileCmd;
 use crate::provider::Provider;
 
 #[derive(Parser)]
@@ -28,6 +30,9 @@ struct Cli {
     /// Use an invented in-memory mailbox instead of Gmail; no account needed
     #[arg(long, global = true)]
     demo: bool,
+    /// Use this profile for one run instead of the active one
+    #[arg(long, global = true, value_parser = profile::name)]
+    profile: Option<String>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -36,6 +41,11 @@ struct Cli {
 enum Command {
     /// Open the browser once and store the token
     Login,
+    /// One profile per account: switch between them and list them
+    Profile {
+        #[command(subcommand)]
+        cmd: ProfileCmd,
+    },
     /// Non-interactive commands over the mailbox
     Mail {
         #[command(subcommand)]
@@ -67,20 +77,21 @@ fn run() -> Result<()> {
         let client = Demo::new();
         return match cli.command {
             Some(Command::Login) => bail!("--demo has no account to log in to"),
+            Some(Command::Profile { .. }) => bail!("--demo has no profiles"),
             Some(Command::Mail { cmd }) => rt.block_on(cli::run(&client, cmd)),
             None => tui::run(&client, &rt),
         };
     }
-    let cfg = dirs::config_dir().context("no config dir")?.join("meili");
-    let cache = Cache::open(
-        &dirs::cache_dir()
-            .context("no cache dir")?
-            .join("meili")
-            .join("gmail.sqlite"),
-    )?;
+    let root = dirs::config_dir().context("no config dir")?.join("meili");
+    let active = match cli.profile {
+        Some(name) => name,
+        None => profile::active(&root)?,
+    };
+    let cfg = root.join("profiles").join(&active);
     match cli.command {
+        Some(Command::Profile { cmd }) => profile::run(&root, &active, cmd),
         Some(Command::Login) => {
-            let client = rt.block_on(Client::new(&cfg, AuthMode::Login, cache))?;
+            let client = rt.block_on(Client::new(&cfg, AuthMode::Login, open_cache(&active)?))?;
             let email = rt.block_on(client.email())?;
             eprintln!(
                 "logged in as {email}; token saved to {}",
@@ -89,14 +100,26 @@ fn run() -> Result<()> {
             Ok(())
         }
         Some(Command::Mail { cmd }) => {
-            let client = rt.block_on(Client::new(&cfg, AuthMode::Existing, cache))?;
+            let client =
+                rt.block_on(Client::new(&cfg, AuthMode::Existing, open_cache(&active)?))?;
             rt.block_on(cli::run(&client, cmd))
         }
         None => {
-            let client = rt.block_on(Client::new(&cfg, AuthMode::Existing, cache))?;
+            let client =
+                rt.block_on(Client::new(&cfg, AuthMode::Existing, open_cache(&active)?))?;
             tui::run(&client, &rt)
         }
     }
+}
+
+fn open_cache(profile: &str) -> Result<Cache> {
+    Cache::open(
+        &dirs::cache_dir()
+            .context("no cache dir")?
+            .join("meili")
+            .join(profile)
+            .join("gmail.sqlite"),
+    )
 }
 
 #[cfg(test)]
@@ -175,6 +198,25 @@ mod tests {
         assert!(parse(&["--demo", "mail", "list"]).is_ok_and(|c| c.demo));
         assert!(parse(&["mail", "list", "--demo"]).is_ok_and(|c| c.demo));
         assert!(parse(&["mail", "list"]).is_ok_and(|c| !c.demo));
+    }
+
+    #[test]
+    fn profile_use_needs_a_plain_name() {
+        assert!(parse(&["profile", "use", "work"]).is_ok());
+        assert!(parse(&["profile", "ls"]).is_ok());
+        assert!(parse(&["profile", "use"]).is_err());
+        assert!(parse(&["profile", "use", "../work"]).is_err());
+    }
+
+    #[test]
+    fn profile_flag_goes_before_or_after_the_subcommand() {
+        assert!(parse(&["--profile=work"]).is_ok_and(|c| c.profile.as_deref() == Some("work")));
+        assert!(
+            parse(&["mail", "list", "--profile=work"])
+                .is_ok_and(|c| c.profile.as_deref() == Some("work"))
+        );
+        assert!(parse(&["mail", "list"]).is_ok_and(|c| c.profile.is_none()));
+        assert!(parse(&["--profile=a/b"]).is_err());
     }
 
     #[test]
