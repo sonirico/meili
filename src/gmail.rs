@@ -18,7 +18,9 @@ use tokio::sync::Notify;
 
 use crate::auth::{BrowserDelegate, NoLoginDelegate};
 use crate::cache::Cache;
-use crate::mail::{Action, Attachment, Label, Message as Mail, Page, Parent, Selection, Summary};
+use crate::mail::{
+    Action, Attachment, Label, Message as Mail, Page, Parent, Selection, Summary, thread_order,
+};
 use crate::provider::Provider;
 
 const SCOPE: &str = "https://mail.google.com/";
@@ -119,6 +121,21 @@ impl Client {
         max: u32,
     ) -> Result<(Vec<String>, Option<String>)> {
         let users = self.hub.users();
+        if let Selection::Thread(id) = sel {
+            let (_, thread) = users
+                .threads_get(USER, id)
+                .format("minimal")
+                .add_scope(SCOPE)
+                .doit()
+                .await?;
+            let ids = thread
+                .messages
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|m| m.id)
+                .collect();
+            return Ok((ids, None));
+        }
         let mut call = users
             .messages_list(USER)
             .max_results(max)
@@ -127,6 +144,7 @@ impl Client {
         call = match sel {
             Selection::Label(id) => call.add_label_ids(id),
             Selection::Query(q) => call.q(q),
+            Selection::Thread(_) => unreachable!("handled above"),
         };
         if let Some(t) = token {
             call = call.page_token(t);
@@ -149,17 +167,20 @@ impl Client {
             .format("full")
             .param(
                 "fields",
-                "labelIds,payload(headers(name,value),filename,parts(filename,parts(filename,parts(filename))))",
+                "threadId,labelIds,payload(headers(name,value),filename,parts(filename,parts(filename,parts(filename))))",
             )
             .add_scope(SCOPE)
             .doit()
             .await?;
         Ok(Summary {
+            message_id: header(&msg, "Message-ID").trim().to_string(),
+            in_reply_to: header(&msg, "In-Reply-To").trim().to_string(),
             from: header(&msg, "From"),
             subject: header(&msg, "Subject"),
             date: header(&msg, "Date"),
             labels: msg.label_ids.unwrap_or_default(),
             attachments: msg.payload.as_ref().map_or_else(Vec::new, attachment_names),
+            thread: msg.thread_id.unwrap_or_default(),
             id,
         })
     }
@@ -233,7 +254,11 @@ impl Provider for Client {
             .await?;
         self.cache.put(&fetched)?;
         cached.extend(fetched.into_iter().map(|s| (s.id.clone(), s)));
-        let items = ids.iter().filter_map(|id| cached.remove(id)).collect();
+        let items: Vec<Summary> = ids.iter().filter_map(|id| cached.remove(id)).collect();
+        let items = match sel {
+            Selection::Thread(_) => thread_order(items),
+            _ => items,
+        };
         Ok(Page { items, next })
     }
 

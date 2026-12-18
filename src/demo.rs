@@ -2,7 +2,9 @@ use std::sync::Mutex;
 
 use anyhow::{Context, Result, anyhow};
 
-use crate::mail::{Action, Attachment, Label, Message, Page, Parent, Selection, Summary};
+use crate::mail::{
+    Action, Attachment, Label, Message, Page, Parent, Selection, Summary, thread_order,
+};
 use crate::provider::Provider;
 
 const EMAIL: &str = "ada@example.com";
@@ -11,6 +13,8 @@ const SENT_DATE: &str = "Sat, 21 Nov 2026 09:00:00 +0000";
 
 struct Entry {
     id: String,
+    thread: String,
+    in_reply_to: String,
     from: String,
     subject: String,
     date: String,
@@ -101,11 +105,17 @@ impl Provider for Demo {
         };
         let selected: Vec<&Entry> = state.entries.iter().filter(|e| selects(sel, e)).collect();
         let end = (start + PAGE_SIZE).min(selected.len());
+        let items: Vec<Summary> = selected[start.min(end)..end]
+            .iter()
+            .map(|e| summary(e))
+            .collect();
+        let items = match sel {
+            // The entries are newest first; a thread reads oldest first.
+            Selection::Thread(_) => thread_order(items.into_iter().rev().collect()),
+            _ => items,
+        };
         Ok(Page {
-            items: selected[start.min(end)..end]
-                .iter()
-                .map(|e| summary(e))
-                .collect(),
+            items,
             next: (end < selected.len()).then(|| end.to_string()),
         })
     }
@@ -144,15 +154,15 @@ impl Provider for Demo {
             .rsplit_once('<')
             .map_or(entry.from.as_str(), |(_, addr)| addr.trim_end_matches('>'));
         Ok(Parent {
-            thread: entry.id.clone(),
-            message_id: format!("{}@example.com", entry.id),
+            thread: entry.thread.clone(),
+            message_id: message_id(&entry.id),
             references: Vec::new(),
             from: from.to_string(),
             subject: entry.subject.clone(),
         })
     }
 
-    async fn send(&self, raw: Vec<u8>, _thread: Option<String>) -> Result<String> {
+    async fn send(&self, raw: Vec<u8>, thread: Option<String>) -> Result<String> {
         let parsed = mail_parser::MessageParser::default()
             .parse(&raw)
             .context("cannot parse message")?;
@@ -161,6 +171,11 @@ impl Provider for Demo {
         let id = format!("19a6f0c4b2e1{:04x}", state.created);
         let entry = Entry {
             id: id.clone(),
+            thread: thread.unwrap_or_else(|| id.clone()),
+            in_reply_to: parsed
+                .in_reply_to()
+                .and_then(|list| list.iter().next().map(str::to_string))
+                .unwrap_or_default(),
             from: EMAIL.to_string(),
             subject: parsed.subject().unwrap_or_default().to_string(),
             date: SENT_DATE.to_string(),
@@ -225,6 +240,9 @@ fn find<'a>(state: &'a State, id: &str) -> Result<&'a Entry> {
 fn summary(entry: &Entry) -> Summary {
     Summary {
         id: entry.id.clone(),
+        thread: entry.thread.clone(),
+        message_id: message_id(&entry.id),
+        in_reply_to: entry.in_reply_to.clone(),
         from: entry.from.clone(),
         subject: entry.subject.clone(),
         date: entry.date.clone(),
@@ -238,6 +256,7 @@ fn summary(entry: &Entry) -> Summary {
 fn selects(sel: &Selection, entry: &Entry) -> bool {
     let query = match sel {
         Selection::Label(id) => return entry.labels.contains(id),
+        Selection::Thread(id) => return entry.thread == *id,
         Selection::Query(q) => q.to_lowercase(),
     };
     let trashed = entry.labels.iter().any(|l| l == "TRASH");
@@ -258,6 +277,21 @@ fn selects(sel: &Selection, entry: &Entry) -> bool {
         })
 }
 
+fn id(n: usize) -> String {
+    format!("19a6f0c4b2e0{n:04x}")
+}
+
+fn message_id(id: &str) -> String {
+    format!("{id}@example.com")
+}
+
+/// Makes `entry` an answer to entry `parent`, in the thread that entry `root` started.
+fn reply(root: usize, parent: usize, mut entry: Entry) -> Entry {
+    entry.thread = id(root);
+    entry.in_reply_to = message_id(&id(parent));
+    entry
+}
+
 fn entry(
     n: usize,
     date: &str,
@@ -268,7 +302,9 @@ fn entry(
     attachments: &[(&str, usize)],
 ) -> Entry {
     Entry {
-        id: format!("19a6f0c4b2e0{n:04x}"),
+        id: id(n),
+        thread: id(n),
+        in_reply_to: String::new(),
         from: from.to_string(),
         subject: subject.to_string(),
         date: date.to_string(),
@@ -317,6 +353,20 @@ fn entries() -> Vec<Entry> {
              closes 45 minutes before departure.",
             &[("boarding-passes.pdf", 181_904), ("trip.ics", 2_310)],
         ),
+        reply(
+            5,
+            17,
+            entry(
+                20,
+                "Fri, 20 Nov 2026 09:15:26 +0000",
+                "Tomas Vidal <tomas@harbor.example>",
+                "Re: Design review recording",
+                &["INBOX", "UNREAD", "Label_3"],
+                "Works for me. Send the write-up when it is ready and I will book the \
+                 follow-up.\n\nTomas",
+                &[],
+            ),
+        ),
         entry(
             4,
             "Fri, 20 Nov 2026 08:01:44 +0000",
@@ -327,6 +377,19 @@ fn entries() -> Vec<Entry> {
              guide to vim motions outside vim\n- Reader mail: your worst inbox stories\n\nRead \
              on the web or just keep scrolling.",
             &[],
+        ),
+        reply(
+            5,
+            5,
+            entry(
+                19,
+                "Thu, 19 Nov 2026 21:02:48 +0000",
+                "Priya Nair <priya@harbor.example>",
+                "Re: Design review recording",
+                &["INBOX", "Label_3"],
+                "Client side for me. The API team has no room for it this quarter.\n\nPriya",
+                &[],
+            ),
         ),
         entry(
             5,
@@ -456,14 +519,18 @@ fn entries() -> Vec<Entry> {
             "Changes from legal are in. Section 4 is the one to read closely.\n\nTomas",
             &[("contract-v2.docx", 132_990)],
         ),
-        entry(
-            17,
-            "Thu, 19 Nov 2026 16:40:02 +0000",
-            "ada@example.com",
-            "Re: Design review recording",
-            &["SENT"],
-            "Thanks, Tomas. I vote for behind the API. I will write it up tomorrow.\n\nAda",
-            &[],
+        reply(
+            5,
+            5,
+            entry(
+                17,
+                "Thu, 19 Nov 2026 20:10:02 +0000",
+                "ada@example.com",
+                "Re: Design review recording",
+                &["SENT"],
+                "Thanks, Tomas. I vote for behind the API. I will write it up tomorrow.\n\nAda",
+                &[],
+            ),
         ),
         entry(
             18,
@@ -534,6 +601,25 @@ mod tests {
         demo.apply(&add, &[INVOICE.to_string()]).await.unwrap();
 
         assert_eq!(demo.all_ids(&travel).await.unwrap().len(), before + 1);
+    }
+
+    #[tokio::test]
+    async fn thread_page_comes_in_reply_order() {
+        let demo = Demo::new();
+        let thread = Selection::Thread("19a6f0c4b2e00005".to_string());
+
+        let page = demo.page(&thread, None).await.unwrap();
+
+        let ids: Vec<&str> = page.items.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "19a6f0c4b2e00005",
+                "19a6f0c4b2e00011",
+                "19a6f0c4b2e00014",
+                "19a6f0c4b2e00013",
+            ]
+        );
     }
 
     #[tokio::test]

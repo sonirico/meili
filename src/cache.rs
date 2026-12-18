@@ -9,7 +9,7 @@ use crate::mail::Summary;
 
 const SEP: char = '\x1f';
 /// Bump when the table shape changes; the cache is rebuilt from Gmail.
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 /// Local copy of message metadata so a listing only asks Gmail for ids it has not seen.
 pub struct Cache {
@@ -28,6 +28,9 @@ impl Cache {
                 "DROP TABLE IF EXISTS messages;
                  CREATE TABLE messages (
                     id TEXT PRIMARY KEY,
+                    thread TEXT NOT NULL,
+                    message_id TEXT NOT NULL,
+                    in_reply_to TEXT NOT NULL,
                     sender TEXT NOT NULL,
                     subject TEXT NOT NULL,
                     date TEXT NOT NULL,
@@ -45,7 +48,8 @@ impl Cache {
     pub fn get(&self, ids: &[String]) -> Result<HashMap<String, Summary>> {
         let conn = self.conn.lock().expect("cache lock");
         let mut stmt = conn.prepare(
-            "SELECT sender, subject, date, labels, attachments FROM messages WHERE id = ?1",
+            "SELECT sender, subject, date, labels, attachments, thread, message_id, in_reply_to
+             FROM messages WHERE id = ?1",
         )?;
         let mut found = HashMap::new();
         for id in ids {
@@ -57,6 +61,9 @@ impl Cache {
                     id.clone(),
                     Summary {
                         id: id.clone(),
+                        thread: row.get(5)?,
+                        message_id: row.get(6)?,
+                        in_reply_to: row.get(7)?,
                         from: row.get(0)?,
                         subject: row.get(1)?,
                         date: row.get(2)?,
@@ -74,15 +81,19 @@ impl Cache {
         let tx = conn.transaction()?;
         for s in items {
             tx.execute(
-                "INSERT OR REPLACE INTO messages (id, sender, subject, date, labels, attachments)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT OR REPLACE INTO messages
+                 (id, sender, subject, date, labels, attachments, thread, message_id, in_reply_to)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     s.id,
                     s.from,
                     s.subject,
                     s.date,
                     join(&s.labels),
-                    join(&s.attachments)
+                    join(&s.attachments),
+                    s.thread,
+                    s.message_id,
+                    s.in_reply_to
                 ],
             )?;
         }
@@ -120,6 +131,9 @@ mod tests {
     fn summary(id: &str) -> Summary {
         Summary {
             id: id.to_string(),
+            thread: "t".to_string(),
+            message_id: "m@b".to_string(),
+            in_reply_to: "p@b".to_string(),
             from: "a@b".to_string(),
             subject: "hi".to_string(),
             date: "d".to_string(),
@@ -138,6 +152,9 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got["1"].labels, vec!["INBOX", "UNREAD"]);
         assert_eq!(got["1"].attachments, vec!["a.pdf"]);
+        assert_eq!(got["1"].thread, "t");
+        assert_eq!(got["1"].message_id, "m@b");
+        assert_eq!(got["1"].in_reply_to, "p@b");
 
         cache.remove(&["1".to_string()]).unwrap();
         assert!(cache.get(&["1".to_string()]).unwrap().is_empty());

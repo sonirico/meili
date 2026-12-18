@@ -13,7 +13,7 @@ use ratatui::{DefaultTerminal, Frame};
 use tokio::runtime::Runtime;
 
 use crate::cli::{human_size, safe_name};
-use crate::mail::{Action, Attachment, Label, Message, Page, Selection};
+use crate::mail::{Action, Attachment, Label, Message, Page, Selection, depths};
 use crate::provider::Provider;
 
 const HALF_PAGE: usize = 15;
@@ -162,6 +162,7 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
     let where_ = match &app.sel {
         Selection::Label(_) => app.labels[app.label].name.clone(),
         Selection::Query(q) => format!("/{q}"),
+        Selection::Thread(_) => "thread".to_string(),
     };
     let more = if app.page.next.is_some() { "+" } else { "" };
     let lines = vec![
@@ -193,7 +194,11 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn render_table(f: &mut Frame, app: &App, area: Rect) {
-    let rows = app.page.items.iter().map(|s| {
+    let depths = match app.sel {
+        Selection::Thread(_) => depths(&app.page.items),
+        _ => vec![0; app.page.items.len()],
+    };
+    let rows = app.page.items.iter().zip(depths).map(|(s, depth)| {
         let unread = s.labels.iter().any(|l| l == "UNREAD");
         let text = if unread {
             Style::default()
@@ -207,7 +212,7 @@ fn render_table(f: &mut Frame, app: &App, area: Rect) {
             Cell::from(icons),
             Cell::from(short_date(&s.date)).style(Style::default().fg(DIM)),
             Cell::from(short_from(&s.from)).style(Style::default().fg(KEY)),
-            Cell::from(s.subject.as_str()).style(text),
+            Cell::from(format!("{}{}", branch(depth), s.subject)).style(text),
         ])
     });
     let header = Row::new(vec!["", "DATE", "FROM", "SUBJECT"]).style(
@@ -345,6 +350,7 @@ fn render_hints(f: &mut Frame, app: &App, area: Rect) {
             ("g/G", "top/end"),
             ("C-d/u", "page"),
             ("enter", "read"),
+            ("t", "thread"),
             ("o", "attachments"),
             ("a", "archive"),
             ("d", "trash"),
@@ -395,6 +401,14 @@ fn pane(title: &str) -> Block<'static> {
             format!(" {title} "),
             Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
         ))
+}
+
+/// The indent and the corner that hang a thread row under the message it answers.
+fn branch(depth: usize) -> String {
+    match depth {
+        0 => String::new(),
+        _ => format!("{}\u{2514} ", "  ".repeat(depth - 1)),
+    }
 }
 
 /// One glyph per attachment kind, by file extension.
@@ -600,11 +614,14 @@ fn handle_list_key(ctx: &mut Ctx<impl Provider>, app: &mut App, key: KeyEvent) -
     match key.code {
         KeyCode::Char('q') => return Ok(true),
         KeyCode::Char('c') if ctrl => return Ok(true),
-        KeyCode::Esc => {
-            if let Selection::Query(_) = app.sel {
-                load_label(ctx, app)?;
+        KeyCode::Esc => match app.sel {
+            Selection::Label(_) => {}
+            Selection::Query(_) => load_label(ctx, app)?,
+            Selection::Thread(_) => {
+                app.sel = Selection::Label(app.labels[app.label].id.clone());
+                reload(ctx, app, false)?;
             }
-        }
+        },
         KeyCode::Down | KeyCode::Char('j') => next_row(ctx, app, 1)?,
         KeyCode::Up | KeyCode::Char('k') => app.cursor = app.cursor.saturating_sub(1),
         KeyCode::Char('d') | KeyCode::Char('f') | KeyCode::PageDown
@@ -655,6 +672,7 @@ fn handle_list_key(ctx: &mut Ctx<impl Provider>, app: &mut App, key: KeyEvent) -
             }
         }
         KeyCode::Enter => read(ctx, app)?,
+        KeyCode::Char('t') => load_thread(ctx, app)?,
         KeyCode::Char('o') => {
             if app
                 .page
@@ -732,6 +750,18 @@ fn load_label(ctx: &mut Ctx<impl Provider>, app: &mut App) -> Result<()> {
     load(ctx, app, sel)
 }
 
+/// Lists the whole thread of the message under the cursor and keeps the cursor on that message.
+fn load_thread(ctx: &mut Ctx<impl Provider>, app: &mut App) -> Result<()> {
+    let Some(item) = app.page.items.get(app.cursor) else {
+        return Ok(());
+    };
+    let id = item.id.clone();
+    let sel = Selection::Thread(item.thread.clone());
+    load(ctx, app, sel)?;
+    app.cursor = app.page.items.iter().position(|s| s.id == id).unwrap_or(0);
+    Ok(())
+}
+
 /// Moves the cursor down `n` rows, loading the next page when it runs past the end.
 fn next_row(ctx: &mut Ctx<impl Provider>, app: &mut App, n: usize) -> Result<()> {
     let target = app.cursor.saturating_add(n);
@@ -804,6 +834,13 @@ mod tests {
         assert_eq!(icon("a.jpeg"), icon("b.png"));
         assert_ne!(icon("a.pdf"), icon("a.xlsx"));
         assert_eq!(icon("noext"), icon("weird.bin"));
+    }
+
+    #[test]
+    fn branch_indents_one_step_per_reply_level() {
+        assert_eq!(branch(0), "");
+        assert_eq!(branch(1), "\u{2514} ");
+        assert_eq!(branch(2), "  \u{2514} ");
     }
 
     #[test]

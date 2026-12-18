@@ -108,6 +108,7 @@ slides, archive, audio, video, calendar, or a paperclip for anything else.
 | `gg` `G` | first / last row (`G` loads every remaining page) |
 | `C-d` `C-u` `C-f` `C-b` | half page down / up |
 | `Enter` | read the message |
+| `t` | thread of the message, as a tree: each answer sits under the message it answers; `Esc` goes back to the label |
 | `o` | attachments picker: `Enter` saves to `~/Downloads/meili/` and opens it with the system handler, `s` only saves |
 | `a` | archive |
 | `d` | trash |
